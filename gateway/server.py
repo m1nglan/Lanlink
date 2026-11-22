@@ -110,6 +110,16 @@ def load_keys():
         oc = cfg.get("openclaw", {})
         llm = cfg.get("llm", {})
         qw = cfg.get("qweather", {})
+        xf = cfg.get("xfyun", {})
+        # ★ token / xfyun 也从 config.json 读（源码里只留占位）
+        if cfg.get("token"):
+            CONFIG["token"] = cfg["token"]
+        for k in ("app_id", "api_key", "api_secret"):
+            if xf.get(k):
+                CONFIG["xfyun"][k] = xf[k]
+        if "wpgs" in xf:
+            CONFIG["xfyun"]["wpgs"] = xf["wpgs"]
+
         CONFIG["openclaw"]["base_url"] = oc.get("base_url", CONFIG["openclaw"]["base_url"])
         CONFIG["openclaw"]["token"] = oc.get("token", CONFIG["openclaw"]["token"])
         CONFIG["openclaw"]["session_key"] = oc.get("session_key", CONFIG["openclaw"]["session_key"])
