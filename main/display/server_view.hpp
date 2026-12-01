@@ -16,12 +16,12 @@
  * ★ 值没变就不写 (省重排/重绘)。
  * ================================================================ */
 
-#include "business/bus_msg.hpp"
+#include "drivers/usage.hpp"     /* usage::info_t —— 数据源已从 resp_q 搬到快照模块 */
 
 namespace server_view {
 
 /*! 把一份服务器监控写到 Server 屏。 */
-void apply(const usage_t *u);
+void apply(const usage::info_t *u);
 
 /*! 当前激活屏是不是 Server 屏。
  *  ★ 业务层 (ui_bridge) 用它决定"要不要切 svc usage", 免得认识 ui_Server 这种屏符号。 */

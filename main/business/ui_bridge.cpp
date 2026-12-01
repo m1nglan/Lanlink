@@ -8,6 +8,8 @@
 
 #include "drivers/ws.hpp"
 #include "drivers/weather.hpp"      /* 天气: 解析 + 最新快照 */
+#include "drivers/usage.hpp"        /* 服务器监控快照 (私有锁 + 脏位) */
+#include "drivers/balance.hpp"      /* 余额快照 (4 字节原子, 无锁) */
 #include "lvgl_port.hpp"     /* lvgl_port_set_encoder_enabled: 录音期间禁止转屏 */
 
 #include "display/chat_view.hpp"   /* ★ 气泡的创建/更新/销毁全搬到这里了 */
@@ -78,8 +80,10 @@ esp_err_t UiBridge::init(void)
     weather::init();
     WS::get().set_handler("weather", &UiBridge::on_weather, this);
 
-    /* ★ 服务器监控: 切到 usage 服务后网关每 2 秒自动推一条 {"type":"usage",...}
-     *   载荷塞在 resp_msg_t.u.usage (42 字节, 不超原来 64 字节的 union) ✓ */
+    /* ★ 服务器监控: 切到 usage 服务后网关每 2 秒自动推一条。
+     *   走 drivers/usage 的"快照 + 脏位"（模块内部一把私有锁），**不再占用 resp_q** ✗
+     *   ★ usage::init() 建那把私有锁；balance 是无锁的（4 字节原子），不需要 init。 */
+    usage::init();
     WS::get().set_handler("usage", &UiBridge::on_usage, this);
 
     /* ★ 余额: 切到 balance 服务后网关推一次 (不像 usage 那样定时推 ✗),
@@ -422,43 +426,43 @@ void UiBridge::on_usage(const char *payload, int len, void *ctx)
         return;
     }
 
-    resp_msg_t m = {};
-    m.kind = RESP_USAGE;
-    m.t_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    usage::info_t u = {};
 
-    /* 网关把 ram_used/disk_used 发成字符串, 其余是整数 */
+    /* 网关把 ram_used/disk_used/cpu_str 发成字符串, 其余是整数 */
     cJSON *v = NULL;
-    v = cJSON_GetObjectItem(root, "cpu");       m.u.usage.cpu      = (int16_t)(v ? v->valueint : 0);
-    v = cJSON_GetObjectItem(root, "ram_pct");   m.u.usage.ram_pct  = (int16_t)(v ? v->valueint : 0);
-    v = cJSON_GetObjectItem(root, "disk_pct");  m.u.usage.disk_pct = (int16_t)(v ? v->valueint : 0);
-    v = cJSON_GetObjectItem(root, "rx");        m.u.usage.rx       = (int16_t)(v ? v->valueint : 0);
-    v = cJSON_GetObjectItem(root, "tx");        m.u.usage.tx       = (int16_t)(v ? v->valueint : 0);
+    v = cJSON_GetObjectItem(root, "cpu");       u.cpu      = (int16_t)(v ? v->valueint : 0);
+    v = cJSON_GetObjectItem(root, "ram_pct");   u.ram_pct  = (int16_t)(v ? v->valueint : 0);
+    v = cJSON_GetObjectItem(root, "disk_pct");  u.disk_pct = (int16_t)(v ? v->valueint : 0);
+    v = cJSON_GetObjectItem(root, "rx");        u.rx       = (int16_t)(v ? v->valueint : 0);
+    v = cJSON_GetObjectItem(root, "tx");        u.tx       = (int16_t)(v ? v->valueint : 0);
 
     v = cJSON_GetObjectItem(root, "ram_used");
     if (cJSON_IsString(v) && v->valuestring != NULL) {
-        strlcpy(m.u.usage.ram_used, v->valuestring, sizeof(m.u.usage.ram_used));
+        strlcpy(u.ram_used, v->valuestring, sizeof(u.ram_used));
     }
     v = cJSON_GetObjectItem(root, "disk_used");
     if (cJSON_IsString(v) && v->valuestring != NULL) {
-        strlcpy(m.u.usage.disk_used, v->valuestring, sizeof(m.u.usage.disk_used));
+        strlcpy(u.disk_used, v->valuestring, sizeof(u.disk_used));
     }
     /* ★ CPU 负载文字, 网关字段名是 cpu_str, 形如 "0.3/2 Core"。
      *   用字符串是为了让网关自己决定格式 (负载/核心数/线程数), 板子只负责原样显示 ✓ */
     v = cJSON_GetObjectItem(root, "cpu_str");
     if (cJSON_IsString(v) && v->valuestring != NULL) {
-        strlcpy(m.u.usage.cpu_str, v->valuestring, sizeof(m.u.usage.cpu_str));
+        strlcpy(u.cpu_str, v->valuestring, sizeof(u.cpu_str));
     }
     cJSON_Delete(root);
 
-    get().post_resp_msg(m);      /* ★ 静态成员没法直接拿到单例 → 用 get() */
+    /* ★ 写快照 + 置脏位（模块内部一把私有锁, 临界区只有一次 memcmp/memcpy） */
+    usage::put(&u);
 }
 
 void UiBridge::on_balance(const char *payload, int len, void *ctx)
 {
     (void)ctx;
-    /* ★ 跑在 websocket_task 且持 client->lock → 只解析 + 投队列, 不碰 LVGL。
+    /* ★ 跑在 websocket_task 且持 client->lock → 只解析 + 写快照, 不碰 LVGL。
      *   报文: {"type":"balance","balance":true,"total":11.96,"t":1792411591}
-     *   ⚠️ total 是【浮点】number, 不是字符串 ✗ 用 valuedouble 取。 */
+     *   ⚠️ total 是【浮点】number, 不是字符串 ✗ 用 valuedouble 取。
+     *   ★ 余额是 4 字节 → balance::put 内部是原子写, **无锁** ✓ */
     cJSON *root = cJSON_ParseWithLength(payload, (size_t)len);
     if (root == NULL) {
         ESP_LOGW(TAG, "balance: JSON 解析失败, 忽略");
@@ -473,11 +477,7 @@ void UiBridge::on_balance(const char *payload, int len, void *ctx)
     const double total = v->valuedouble;
     cJSON_Delete(root);
 
-    resp_msg_t m = {};
-    m.kind = RESP_BALANCE;
-    m.t_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    m.u.f32 = (float)total;
-    get().post_resp_msg(m);
+    balance::put((float)total);
 }
 
 void UiBridge::drain_queues(void)   //< LVGL 侧把两个队列取空 (见 MD/PROTOCOL.md)
@@ -533,12 +533,6 @@ void UiBridge::drain_queues(void)   //< LVGL 侧把两个队列取空 (见 MD/PR
              * 到那时 post_resp(RESP_STATUS, "…") 就有调用者了。
              * ⚠️ 必须单独一个分支 —— 掉到下面的 else 会被当成识别结果打成 [结果]。 */
             ESP_LOGI(TAG, "[提示] %s", r.u.text);
-        } else if (r.kind == RESP_USAGE) {
-            /* 服务器监控 —— 载荷在 u.usage 里, 直接交给上屏模块 */
-            server_view::apply(&r.u.usage);
-        } else if (r.kind == RESP_BALANCE) {
-            /* 余额 —— 载荷在 u.f32 里 */
-            balance_view::apply(r.u.f32);
         } else if (r.kind == RESP_KEY) {
             /* ★★★ 物理按键的【语义判断】全在这里 —— 按键回调只负责报告按了哪个键。
              *
@@ -705,16 +699,32 @@ void UiBridge::drain_queues(void)   //< LVGL 侧把两个队列取空 (见 MD/PR
         }
     }
 
-    /* ---- ③ 天气 (没有队列, 靠脏标记交接) ----
-     * ★ 为什么放在两个 while 之后: 天气和会话内容完全无关, 顺序无所谓;
+    /* ---- ③ 数据快照 (全部"最新值"型, 都不走队列) ----
+     * ★ 三个都放在两个 while 之后: 它们和会话内容完全无关, 顺序无所谓;
      *   放最后是为了不打断"状态先于内容"那条铁律的阅读顺序。
-     * ★ take_dirty() 读到就清 → 同一份数据不会重复上屏 (weather::handle 内部还会
-     *   做"值没变不置脏"的判断, 两道保险)。 */
+     * ★ 每个模块自己判断"值有没有变" → 没变就一次都不碰控件 ✓
+     *
+     *   weather  —— 58+ 字节, take_dirty() + get() 两步（因为它还要给启动门答 has_data）
+     *   usage    —— 58 字节, take(&out) 一步（模块内部一把私有锁）
+     *   balance  —— **4 字节, 无锁**（std::atomic<float>，一次 4 字节读写天然原子）
+     */
     if (weather::take_dirty()) {
         weather::snapshot_t w{};
         weather::get(&w);
         if (w.valid) {
             weather_view::apply(&w.info);
+        }
+    }
+    {
+        usage::info_t u{};
+        if (usage::take(&u)) {
+            server_view::apply(&u);
+        }
+    }
+    {
+        float bal = 0.0f;
+        if (balance::take(&bal)) {
+            balance_view::apply(bal);
         }
     }
 

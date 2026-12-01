@@ -66,7 +66,7 @@ bool is_active(void)
     return (ui_Server != nullptr) && (lv_screen_active() == ui_Server);
 }
 
-void apply(const usage_t *u)
+void apply(const usage::info_t *u)
 {
     if (u == nullptr) {
         return;

@@ -125,13 +125,14 @@ private:
     static void on_weather(const char *payload, int len, void *ctx);
 
     /*! WS 回调: 网关的 {"type":"usage",...}（切到 usage 服务后每 2 秒自动推）。
-     *  跑在 websocket_task 且持锁 → 只解析 + 投 resp_q，不碰 LVGL。
-     *  ★ 载荷塞在 resp_msg_t 的 u.usage 里（42 字节，不超原来的 64 字节 union）✓ */
+     *  跑在 websocket_task 且持锁 → 只解析 + usage::put()，不碰 LVGL。
+     *  ★ 走驱动层的"快照 + 脏位"（drivers/usage），**不占 resp_q** ✓
+     *    （它 2 秒一条，走 resp_q 会把按键/会话状态挤掉）*/
     static void on_usage(const char *payload, int len, void *ctx);
 
     /*! WS 回调: 网关的 {"type":"balance",...}（切到 balance 服务后推一次, 之后靠 get）。
-     *  跑在 websocket_task 且持锁 → 只解析 + 投 resp_q，不碰 LVGL。
-     *  ★ 载荷用 resp_msg_t 的 u.f32（余额本身就是单精度够用）✓ */
+     *  跑在 websocket_task 且持锁 → 只解析 + balance::put()，不碰 LVGL。
+     *  ★ 余额是 4 字节 → balance::put 内部是原子写，**无锁** ✓ */
     static void on_balance(const char *payload, int len, void *ctx);
 
     bool push_voice_cmd(voice_cmd_t cmd, int32_t arg); 

@@ -78,33 +78,18 @@ typedef enum {    //< 状态 键
     RESP_ASR_STATUS,      /*!< 会话状态 (开始/结束/中止)   → u.sta */
     RESP_STATUS,          /*!< 通用短提示 (≤21 汉字)     → u.text */
     RESP_KEY,             /*!< ★ 物理按键原始事件 → u.i32 = (key_id << 1) | pressed */
-    RESP_USAGE,           /*!< ★ 服务器监控 → u.usage */
-    RESP_BALANCE,         /*!< ★ 余额 → u.f32 = total (元, 2 位小数) */
 } resp_kind_t;
 
-/*! 服务器监控快照 (网关 {"type":"usage"}, 切到 usage 服务后每 2 秒自动推送)。
+/* ================================================================
+ * ★★ resp_q 从此【只放按键 + 状态码】★★
  *
- *  ★★ 为什么能直接塞进 resp_msg_t 的 union: 它只有 42 字节, 而 u.text 本来就占 64
- *     → 加它 **resp_msg_t 不会长大**, resp_q 深 16 也不多花一个字节 ✓
- *
- *  报文 (MD/APIserver.md §5):
- *    {"type":"usage","usage":true,"t":..., "cpu":12,
- *     "ram_used":"1.7G/2G","ram_pct":92,
- *     "disk_used":"33.3G/39.0G","disk_pct":85, "rx":4,"tx":2}
- *  ⚠️ ram_used / disk_used 是【字符串】(带 "G" 和 "/"), 其它都是整数。 */
-typedef struct {
-    int16_t cpu;           /*!< CPU 占用 %    */
-    int16_t ram_pct;       /*!< 内存占用 %    */
-    int16_t disk_pct;      /*!< 磁盘占用 %    */
-    int16_t rx;            /*!< 下行 KB/s     */
-    int16_t tx;            /*!< 上行 KB/s     */
-    char    ram_used[16];  /*!< "1.7G/2G"     */
-    char    disk_used[16]; /*!< "33.3G/39.0G" */
-    char    cpu_str[16];   /*!< ★ "0.3/2 Core" —— 负载/核心数文字, 网关字段名 cpu_str。
-                            *    ★ 用字符串而不是数字: 网关想怎么拼就怎么拼 (负载/核心数/
-                            *      线程数), 板子这边只负责原样显示 ✓
-                            *    16+16=58 字节, 仍不超 u.text 的 64 ✓ */
-} usage_t;                 /*!< 58 字节 */
+ * 为什么把 usage / balance 搬走了（改成 drivers/telemetry 的"快照 + 脏标记"）:
+ *   ① usage 每 2 秒一条 × resp_q 深 16 = 32 秒缓冲。一旦满了, post_resp_msg 只打
+ *      一条告警就把消息【丢掉】—— 而被丢的会是 RESP_KEY(按键) 和 RESP_ASR_STATUS
+ *      (会话状态) ✗ 那种丢法完全静默, 症状是"按了没反应", 极难查
+ *   ② 它们和天气一样只关心"最新值", 排队的旧值处理纯粹是白做 ✗
+ *   ③ 搬走之后 resp_q 回归它本来的语义: 可靠、逐条、每条都不能丢 ✓
+ * ================================================================ */
 
 /*! 物理按键编号。
  *
@@ -137,10 +122,9 @@ typedef struct {
      *  ★ 只放【短】内容: resp_q 深 16, 放长文本会吃掉 16 倍内存 (见 BUS_TEXT_LEN_SHORT)。 */
     union {
         char    text[BUS_TEXT_LEN_SHORT];  /*!< 文本类: 带数值的短提示 (≤21 汉字) */
-        int32_t i32;                       /*!< 32bit 数值类 (余额/百分比/计数) */
-        float   f32;                       /*!< 单精度浮点类 */
-        status_kind_t sta;                 /*!< 状态枚举 —— 目前唯一在用的成员 */
-        usage_t usage;                     /*!< ★ 服务器监控快照 (42 B, 不超 text 的 64 B) */
+        int32_t i32;                       /*!< 32bit 数值类 (按键事件就用它打包) */
+        float   f32;                       /*!< 单精度浮点类 (预留) */
+        status_kind_t sta;                 /*!< 状态枚举 */
     } u;
 } resp_msg_t;             /*!< 76 字节 (旧: 512 时代的 524 字节) */
 
